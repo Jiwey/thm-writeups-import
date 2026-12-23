@@ -1,0 +1,100 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wi-Fi Fundamentals and Reconnaissance — TryHackMe Write-up</title><style>
+body{max-width:720px;margin:40px auto;padding:0 20px;font-family:Georgia,'Times New Roman',serif;
+  font-size:19px;line-height:1.7;color:#242424;background:#fff}
+h1{font-size:2.1em;line-height:1.25;margin:0 0 .3em;font-weight:700;letter-spacing:-.02em}
+h2{font-size:1.5em;margin:1.8em 0 .5em;font-weight:700;letter-spacing:-.01em}
+h3{font-size:1.2em;margin:1.4em 0 .4em;font-weight:700}
+p{margin:0 0 1.1em}
+a{color:#1a73e8}
+ul,ol{margin:0 0 1.1em;padding-left:1.4em}
+li{margin:.25em 0}
+blockquote{margin:1.1em 0;padding:.6em 1em;border-left:3px solid #c7254e;background:#faf7f8;border-radius:0 4px 4px 0}
+blockquote p{margin:.25em 0;font-size:.95em}
+code{font-family:'SF Mono',Consolas,Menlo,monospace;font-size:.82em;background:#f2f3f5;
+  padding:.12em .4em;border-radius:4px;color:#c7254e}
+pre{background:#f6f8fa;border:1px solid #e2e5e9;border-radius:6px;padding:14px 16px;overflow:auto;margin:0 0 1.2em}
+pre code{background:none;color:#24292e;padding:0;font-size:.8em;line-height:1.55}
+figure{margin:1.6em 0;text-align:center}
+figure img{max-width:100%;border:1px solid #e2e5e9;border-radius:6px}
+figcaption{font-size:.8em;color:#6b6b6b;font-style:italic;margin-top:.5em}
+hr{border:none;text-align:center;margin:2em 0;color:#bbb}
+hr:after{content:"\00b7 \00b7 \00b7";letter-spacing:.4em}
+.meta{border-left:3px solid #1a73e8;background:#f5f8ff}
+.meta p{margin:.2em 0}
+</style></head><body><article>
+<h1>Wi-Fi Fundamentals and Reconnaissance — TryHackMe Write-up</h1>
+<blockquote class="meta"><p><strong>Room:</strong> <a href="https://tryhackme.com/room/wififundamentalsandrecon">Wi-Fi Fundamentals and Reconnaissance</a></p><p><strong>Difficulty:</strong> Easy · <strong>Tasks:</strong> 8</p><p><strong>Topics:</strong> Wireless recon, monitor mode, airodump-ng, hidden SSID discovery</p></blockquote>
+<p>A walkthrough of TryHackMe’s <em>Wi-Fi Fundamentals and Reconnaissance</em> room, where we go from the basics of how 802.11 works all the way to uncovering a cloaked access point and pulling a flag out of a router’s admin panel — entirely with the <strong>aircrack-ng</strong> suite and a couple of friends.</p>
+<p>The room ships with a lab machine that simulates a full wireless environment using the Linux <code>mac80211_hwsim</code> driver, which hands us a stack of virtual radios (<code>wlan0</code> through <code>wlan6</code>). Everything below is run from the machine’s <strong>MATE terminal</strong>, so there’s no special hardware required — just the attached VM. The first task is deploy-and-go: hit <strong>Start Machine</strong>, give it a minute to boot, and open the terminal once you have a desktop.</p>
+<figure><img alt="The finished room — all eight tasks solved, from 802.11 theory to pulling the flag out of a cloaked AP’s admin panel." src="f1.jpg"><figcaption>The finished room — all eight tasks solved, from 802.11 theory to pulling the flag out of a cloaked AP’s admin panel.</figcaption></figure>
+<hr>
+<h2>How Wi-Fi Works</h2>
+<p>This task covers the vocabulary we’ll lean on for the rest of the room. A <strong>Wi-Fi network</strong> is built around an <strong>Access Point (AP)</strong> that clients (called <strong>Stations</strong>) associate with. Together an AP and its associated stations form a <strong>Basic Service Set (BSS)</strong>. Wi-Fi operates across different frequency <strong>bands</strong> (2.4 GHz and 5 GHz), and each band is split into <strong>channels</strong>. Two identifiers come up constantly:</p>
+<ul><li>The <strong>BSSID</strong> — the MAC address that uniquely identifies a single access point’s radio.</li><li>The <strong>ESSID</strong> — the human-readable network name you see when you scan for Wi-Fi (e.g. “CoffeeShop-Guest”).</li></ul>
+<blockquote><p><strong>What is the term for the MAC address that uniquely identifies a single access point?</strong> <code>BSSID</code></p><p><strong>What is the term for the human-readable name of a wireless network?</strong> <code>ESSID</code></p></blockquote>
+<hr>
+<h2>802.11 Frames</h2>
+<p>The 802.11 standard defines three classes of frames: <strong>management</strong>, <strong>control</strong>, and <strong>data</strong>. For reconnaissance, the management frames are the interesting ones.</p>
+<ul><li>A <strong>beacon frame</strong> is broadcast by an AP at regular intervals to announce that it exists, along with its capabilities (supported rates, channel, ESSID, and so on). This is what lets your phone populate a list of nearby networks without you doing anything.</li><li>A <strong>probe request</strong> is the opposite direction: a client transmits it to actively hunt for a specific network by name. This matters later — a client probing for a hidden network can leak that network’s name.</li></ul>
+<blockquote><p><strong>Which frame does an AP broadcast periodically to advertise its presence?</strong> <code>Beacon</code> (beacon frame)</p><p><strong>Which management frame does a client send to search for a network by name?</strong> <code>Probe request</code></p></blockquote>
+<hr>
+<h2>Monitor Mode</h2>
+<p>By default a wireless interface runs in <strong>managed mode</strong>, meaning it only listens to traffic destined for it once associated with an AP. For reconnaissance we need <strong>monitor mode</strong>, which lets the card passively capture <em>every</em> 802.11 frame in the air, regardless of who it’s addressed to. The <code>airmon-ng</code> tool handles the switch. First, kill any processes (like NetworkManager) that would fight us for control of the radio:</p>
+<pre><code>sudo airmon-ng check kill</code></pre>
+<p>Then flip <code>wlan0</code> into monitor mode:</p>
+<pre><code>sudo airmon-ng start wlan0</code></pre>
+<p><code>airmon-ng</code> creates a new monitor-mode interface, named by appending <code>mon</code> to the original. Confirm it worked and note the interface type — in the <code>iw dev</code> output you should see the new interface listed with <code>type monitor</code>:</p>
+<pre><code>sudo iw dev</code></pre>
+<blockquote><p><strong>What is the name of the monitor-mode interface created by `airmon-ng start wlan0`?</strong> <code>wlan0mon</code></p></blockquote>
+<hr>
+<h2>Scanning the Airwaves with airodump-ng</h2>
+<p>With <code>wlan0mon</code> up, we can finally start listening. <code>airodump-ng</code> is the sniffer/scanner from the aircrack-ng suite. Let’s sweep the 2.4 GHz band first:</p>
+<pre><code>sudo airodump-ng --band bg wlan0mon</code></pre>
+<p>Then sweep 5 GHz. Here we pin it to a specific channel so the card isn’t hopping around:</p>
+<pre><code>sudo airodump-ng --band a -c 44 wlan0mon</code></pre>
+<p>The output table is worth reading column by column:</p>
+<ul><li><strong>BSSID</strong> — AP MAC address</li><li><strong>PWR</strong> — signal strength (closer to 0 is stronger)</li><li><strong>Beacons</strong> — beacon frames seen</li><li><strong>#Data</strong> — data frames captured</li><li><strong>CH</strong> — channel</li><li><strong>ENC / CIPHER / AUTH</strong> — encryption, cipher, and authentication type</li><li><strong>ESSID</strong> — network name (blank or <code>&lt;length: N&gt;</code> if hidden)</li></ul>
+<p>Scrolling through the results, we spot a cluster of enterprise networks — <code>CorpNet</code>, <code>CorpNet-Secure</code>, and friends — all sitting on <strong>channel 44</strong> with an <strong>AUTH</strong> value of <strong>MGT</strong>. <code>MGT</code> is <code>airodump-ng</code>’s shorthand for management-frame authentication, i.e. <strong>802.1X / WPA-Enterprise</strong>, where clients authenticate against a RADIUS server rather than a shared passphrase.</p>
+<p>One detail to note for later: two separate APs are both broadcasting the ESSID <strong>CorpNet</strong>, with BSSIDs <code>F0:9F:C2:71:22:15</code> and <code>F0:9F:C2:71:22:1A</code>. That’s a classic roaming setup — one logical network served by multiple radios. To save a capture to disk, add <code>-w &lt;prefix&gt;</code>; to zero in on a single target, combine <code>-c</code> (channel) with <code>--bssid</code>:</p>
+<pre><code>sudo airodump-ng --band a -c 44 --bssid F0:9F:C2:71:22:15 -w corpnet-capture wlan0mon</code></pre>
+<blockquote><p><strong>What is the AUTH value shown for an enterprise (802.1X) network?</strong> <code>MGT</code></p><p><strong>Which channel do the enterprise networks operate on?</strong> <code>44</code></p><p><strong>How many access points broadcast the ESSID `CorpNet`?</strong> <code>2</code></p></blockquote>
+<hr>
+<h2>Uncovering Hidden Networks</h2>
+<p>This is the fun one. Scanning 2.4 GHz turns up an AP that’s clearly present — it’s beaconing — but its ESSID shows up as <code>&lt;length: 9&gt;</code> instead of a name. That’s a <strong>cloaked (hidden) network</strong>: the AP suppresses its name in beacon frames. The <code>&lt;length: 9&gt;</code> tells us the hidden name is <strong>9 characters long</strong>. Details of our target:</p>
+<ul><li><strong>BSSID:</strong> <code>F0:9F:C2:6A:88:26</code></li><li><strong>Channel:</strong> <code>11</code></li><li><strong>ESSID:</strong> <code>&lt;length: 9&gt;</code></li></ul>
+<h3>Choosing an approach</h3>
+<p>If a client were already associated and probing, we could just sniff the probe/association frames and read the SSID straight off the wire (the passive approach). But this AP has <strong>no associated clients</strong>, so there’s nothing to listen to. That leaves the <strong>active approach</strong>: we guess the name by hammering the AP with directed probe requests from a wordlist and watching which guess it responds to. <code>mdk4</code> does exactly this. First, park our monitor interface on the target’s channel so we don’t miss replies:</p>
+<pre><code>sudo iw dev wlan0mon set channel 11</code></pre>
+<p>Then run <code>mdk4</code> in probe mode (<code>p</code>), targeting the hidden BSSID and feeding it a list of candidate names:</p>
+<pre><code>sudo mdk4 wlan0mon p -t F0:9F:C2:6A:88:26 -f /home/user/wordlists/ssid-names.txt</code></pre>
+<p><code>mdk4</code> works through the list, and when it hits the right name the AP answers with a probe response that contains the real ESSID: <strong>Staff-Net</strong> (9 characters — matches <code>&lt;length: 9&gt;</code>).</p>
+<h3>Connecting to Staff-Net</h3>
+<p>Now that we know the name, let’s actually join it using a second radio, <code>wlan1</code>. Build a minimal <code>wpa_supplicant</code> profile. The key option is <code>scan_ssid=1</code>, which tells the client to send <strong>directed probe requests</strong> for the network by name (required for hidden SSIDs), and since Staff-Net is open we use <code>key_mgmt=NONE</code>:</p>
+<pre><code>network={
+    ssid=&quot;Staff-Net&quot;
+    scan_ssid=1
+    key_mgmt=NONE
+}</code></pre>
+<p>Bring up the connection and request a lease:</p>
+<pre><code>sudo wpa_supplicant -i wlan1 -c staff-net.conf -B
+sudo dhclient -v wlan1</code></pre>
+<p>DHCP hands us an address on the <strong>192.168.16.0/24</strong> subnet, with the gateway at <strong>192.168.16.1</strong>. Browsing to that gateway reveals a <strong>router configuration panel</strong> still running the manufacturer’s default credentials (<code>admin</code> / <code>admin</code>). Logging in drops the flag right onto the dashboard.</p>
+<blockquote><p><strong>What is the SSID of the hidden network?</strong> <code>Staff-Net</code></p><p><strong>Which channel does the hidden network operate on?</strong> <code>11</code></p><p><strong>In `&lt;length: N&gt;`, what is the value of N?</strong> <code>9</code></p><p><strong>Which `wpa_supplicant` option makes the client probe for a network by name?</strong> <code>scan_ssid=1</code></p><p><strong>What is the flag returned by the gateway panel?</strong> <code>THM{0e6521916c3adf08e5b6830f6675351e4eebec92}</code></p></blockquote>
+<hr>
+<h2>Organising Your Recon</h2>
+<p>Recon is only useful if you can go back to it. The <code>-w</code> flag on <code>airodump-ng</code> writes everything you capture to disk. Given a prefix, it produces a family of files:</p>
+<ul><li><code>.cap</code> — the raw packet capture (open it in Wireshark later)</li><li><code>.csv</code> — a summary of APs and clients</li><li><code>.kismet.csv</code> and <code>.kismet.netxml</code> — Kismet-compatible exports</li><li><code>.log.csv</code> — a running log</li></ul>
+<pre><code>sudo airodump-ng --band abg -w recon-session wlan0mon</code></pre>
+<p>Alongside the captures, keep a simple <strong>target inventory</strong> — a table of BSSID, ESSID, channel, encryption, and any notes — so you always know what you’ve already looked at and what’s still open.</p>
+<blockquote><p><strong>Which `airodump-ng` flag writes captured data to files?</strong> <code>-w</code></p></blockquote>
+<hr>
+<h2>Conclusion</h2>
+<p>That wraps the room. We walked the full wireless recon workflow end to end:</p>
+<ol><li><strong>Learned the vocabulary</strong> — BSSID vs ESSID, bands, channels, BSS.</li><li><strong>Understood 802.11 frames</strong> — beacons advertise, probe requests seek.</li><li><strong>Enabled monitor mode</strong> with <code>airmon-ng</code> to capture all nearby traffic.</li><li><strong>Scanned both bands</strong> with <code>airodump-ng</code> and read off the networks, including an enterprise 802.1X deployment on channel 44.</li><li><strong>Uncovered a hidden network</strong> actively with <code>mdk4</code>, connected to it, and pivoted into a default-credential router panel to grab the flag.</li><li><strong>Saved and organised</strong> our captures so the recon is repeatable.</li></ol>
+<figure><img alt="Room cleared — every task from the airwaves scan to the hidden-SSID flag answered." src="f2.jpg"><figcaption>Room cleared — every task from the airwaves scan to the hidden-SSID flag answered.</figcaption></figure>
+<hr>
+<h2>Final Thoughts</h2>
+<p>This room is a great, hands-on introduction to the reconnaissance half of wireless security — no cracking, no handshakes, just learning to <em>see</em> what’s in the air and how to pull a name out of a network that’s trying to stay quiet. The two lessons that stuck with me: a hidden SSID is <strong>obscurity, not security</strong> (the <code>&lt;length: N&gt;</code> hint alone narrows the search dramatically, and <code>mdk4</code> does the rest), and default credentials on an internal admin panel remain one of the fastest paths from “I’m on the network” to “I own it.” Good hunting, and remember to only do this on networks you’re authorised to test.</p>
+</article></body></html>
